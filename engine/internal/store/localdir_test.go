@@ -47,36 +47,7 @@ func TestLocalDirPersistsAcrossInstances(t *testing.T) {
 	}
 }
 
-// Two independent store instances on the same directory model two nodes
-// sharing one bucket: they must still agree on exactly one winner per slot.
-func TestLocalDirTwoInstancesRace(t *testing.T) {
-	root := t.TempDir()
-	const n = 20
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			s, _ := store.NewLocalDirStore(root) // each goroutine = its own "node"
-			for {
-				h, _ := s.Head()
-				won, err := s.TryAppend(entry(h+1, fmt.Sprint(i)))
-				if err != nil {
-					t.Errorf("%v", err)
-					return
-				}
-				if won {
-					return
-				}
-			}
-		}(i)
-	}
-	wg.Wait()
-	s, _ := store.NewLocalDirStore(root)
-	if h, _ := s.Head(); h != n {
-		t.Fatalf("Head = %d; want %d", h, n)
-	}
-}
+// (The two-instances race moved into the shared contract: contract_test.go, TwoNodesRaceOnTheLog.)
 
 // Losing attempts must not leave temp files or partial slots behind.
 func TestLocalDirNoDebrisAfterRaces(t *testing.T) {
