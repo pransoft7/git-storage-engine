@@ -16,7 +16,7 @@ func TestPendingRoundTrip(t *testing.T) {
 	if p, err := s.LoadPending("1"); err != nil || p != nil {
 		t.Fatalf("want nil,nil got %v,%v", p, err)
 	}
-	in := node.Pending{PushID: "1", Entry: model.Entry{PushID: "x", PackKey: "packs/a.pack",
+	in := node.Pending{Key: "1", Entry: model.Entry{PushID: "x", PackKey: "packs/a.pack",
 		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: model.ZeroOID, New: "n"}}}}
 	if err := s.SavePending(in); err != nil {
 		t.Fatal(err)

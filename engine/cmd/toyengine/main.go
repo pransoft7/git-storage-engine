@@ -113,7 +113,7 @@ func runHook(name string, args []string) int {
 		return 1
 	}
 	c := &coordinator.Coordinator{Store: st, Node: ns, Logf: logf}
-	pushID := strconv.Itoa(os.Getppid()) // hook's parent = git receive-pack
+	pendingKey := strconv.Itoa(os.Getppid()) // hook's parent = git receive-pack; names the pending file
 
 	switch name {
 	case "pre-receive":
@@ -124,7 +124,7 @@ func runHook(name string, args []string) int {
 			return 1
 		}
 		err = c.PreReceive(coordinator.PreReceiveInput{
-			PushID: pushID, Updates: updates, QuarantinePath: os.Getenv("GIT_QUARANTINE_PATH"),
+			PendingKey: pendingKey, PushID: newPushID(), Updates: updates, QuarantinePath: os.Getenv("GIT_QUARANTINE_PATH"),
 		})
 		var rej *coordinator.RejectError
 		switch {
@@ -137,7 +137,7 @@ func runHook(name string, args []string) int {
 			fmt.Fprintln(os.Stderr, "toyengine: internal error:", err)
 			return 1
 		}
-		logf("pre-receive ok push=%s", pushID)
+		logf("pre-receive ok pending=%s", pendingKey)
 
 	case "reference-transaction":
 		if len(args) != 1 {
@@ -147,17 +147,17 @@ func runHook(name string, args []string) int {
 		case "prepared":
 			// An error here aborts the ref update, and the client may hang or see a
 			// disconnect (experiment case C; the packed-delete run). Log loudly.
-			if err := c.Prepared(pushID); err != nil {
-				logf("PREPARED FAILED push=%s: %v", pushID, err)
+			if err := c.Prepared(pendingKey); err != nil {
+				logf("PREPARED FAILED pending=%s: %v", pendingKey, err)
 				fmt.Fprintln(os.Stderr, "toyengine: prepared failed:", err)
 				return 1
 			}
 		case "committed":
-			if err := c.Committed(pushID); err != nil {
+			if err := c.Committed(pendingKey); err != nil {
 				logf("committed handler error (ignored by git): %v", err)
 			}
 		case "aborted":
-			if err := c.Aborted(pushID); err != nil {
+			if err := c.Aborted(pendingKey); err != nil {
 				logf("aborted handler error (ignored by git): %v", err)
 			}
 		}

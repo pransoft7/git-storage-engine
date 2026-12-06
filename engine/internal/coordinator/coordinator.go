@@ -9,8 +9,10 @@
 //	                                    to the log                 (Aborted: log only)
 //
 // Rules:
-//   - All hooks of one push share a PushID (the receive-pack pid). The pending
-//     record in node state is the mailbox from PreReceive to Prepared and Committed.
+//   - All hooks of one push share a PendingKey (the receive-pack pid). The pending
+//     record in node state, named by that key, is the mailbox from PreReceive to
+//     Prepared and Committed. The key can repeat over time; the log identity of a push
+//     is its PushID, generated once in PreReceive's caller and unique across nodes.
 //   - Only pre-receive can refuse cleanly ("remote rejected"). An error in prepared
 //     aborts the push and can hang the client, so refuse early and fail in prepared
 //     only for real trouble.
@@ -62,7 +64,8 @@ func (c *Coordinator) logf(format string, args ...any) {
 
 // PreReceiveInput is everything the pre-receive hook knows about a push.
 type PreReceiveInput struct {
-	PushID         string            // receive-pack pid
+	PendingKey     string            // receive-pack pid: names the node-local pending file
+	PushID         string            // unique id of the push: becomes Entry.PushID in the log
 	Updates        []model.RefUpdate // from stdin: one per ref being pushed
 	QuarantinePath string            // $GIT_QUARANTINE_PATH; "" if unset
 }
@@ -75,6 +78,12 @@ type PreReceiveInput struct {
 // leaves an orphan blob and a stale pending file that nothing cleans up (M2). On one node
 // such races are decided by Git's ref lock, not by our CAS.
 func (c *Coordinator) PreReceive(in PreReceiveInput) error {
+	// A caller bug, not the pusher's fault, so a plain error and not a RejectError. An empty
+	// id would make every entry look alike to S3Store's read-back.
+	if in.PushID == "" {
+		return errors.New("PreReceive: PushID is empty")
+	}
+
 	// v1: one log entry = one ref update. A non-atomic multi-ref push runs as several
 	// separate ref transactions (one "prepared" per ref), which would not match a single
 	// pending entry, and a hook cannot tell whether --atomic was used. So we reject
@@ -104,8 +113,8 @@ func (c *Coordinator) PreReceive(in PreReceiveInput) error {
 	}
 
 	return c.Node.SavePending(node.Pending{
-		PushID: in.PushID,
-		Entry:  model.Entry{PushID: in.PushID, Updates: in.Updates, PackKey: packKey},
+		Key:   in.PendingKey,
+		Entry: model.Entry{PushID: in.PushID, Updates: in.Updates, PackKey: packKey},
 	})
 }
 
@@ -137,19 +146,19 @@ func (c *Coordinator) uploadPack(quarantine string) (string, error) {
 // records its slot. No staged push means "not ours" (e.g. git update-ref): ignored.
 // A repeat for a push already published (Git fires prepared twice on a packed delete)
 // is ignored too.
-func (c *Coordinator) Prepared(pushID string) error {
-	pending, err := c.Node.LoadPending(pushID)
+func (c *Coordinator) Prepared(pendingKey string) error {
+	pending, err := c.Node.LoadPending(pendingKey)
 	if err != nil {
 		return err
 	}
 	if pending == nil {
-		c.logf("push %s: nothing staged, not a push of ours; ignoring", pushID)
+		c.logf("pending %s: nothing staged, not a push of ours; ignoring", pendingKey)
 		return nil
 	}
 	if pending.Entry.Seq != 0 {
 		// Already published - Git can fire more than once per push
 		// This is found to happen in delete packed ref
-		c.logf("push %s: already published as seq %d; ignoring repeated prepared", pushID, pending.Entry.Seq)
+		c.logf("pending %s: already published as seq %d; ignoring repeated prepared", pendingKey, pending.Entry.Seq)
 		return nil
 	}
 	seq, err := wal.Publish(c.Store, pending.Entry)
@@ -159,7 +168,7 @@ func (c *Coordinator) Prepared(pushID string) error {
 
 	// Best effort: the entry is already in the log, so failing to note its slot locally
 	// must not abort the push.
-	c.logf("push %s: published seq=%d %s", pushID, seq, describeUpdates(pending.Entry))
+	c.logf("pending %s: published seq=%d id=%s %s", pendingKey, seq, pending.Entry.PushID, describeUpdates(pending.Entry))
 	pending.Entry.Seq = seq
 	err = c.Node.SavePending(*pending)
 	if err != nil {
@@ -171,13 +180,13 @@ func (c *Coordinator) Prepared(pushID string) error {
 // Committed runs after Git moved the ref: it records the entry's slot as applied and
 // drops the pending record (none means "not ours"; on a packed delete it runs twice
 // and the second call finds nothing).
-func (c *Coordinator) Committed(pushID string) error {
-	pending, err := c.Node.LoadPending(pushID)
+func (c *Coordinator) Committed(pendingKey string) error {
+	pending, err := c.Node.LoadPending(pendingKey)
 	if err != nil {
 		return err
 	}
 	if pending == nil {
-		c.logf("push %s: nothing staged; nothing to record", pushID)
+		c.logf("pending %s: nothing staged; nothing to record", pendingKey)
 		return nil
 	}
 	if pending.Entry.Seq != 0 {
@@ -186,10 +195,10 @@ func (c *Coordinator) Committed(pushID string) error {
 			return err
 		}
 	}
-	if err := c.Node.DeletePending(pushID); err != nil {
+	if err := c.Node.DeletePending(pendingKey); err != nil {
 		return err
 	}
-	c.logf("push %s: committed, applied=%d", pushID, pending.Entry.Seq)
+	c.logf("pending %s: committed, applied=%d", pendingKey, pending.Entry.Seq)
 	return nil
 }
 
@@ -216,7 +225,7 @@ func short(oid string) string {
 // record alone: Git also aborts internal helper transactions (e.g. the packed-refs one on
 // a delete) before the real one, so an abort does not mean the push failed. Stale pending
 // files are an M2 cleanup. A published entry is never retracted (the log is append-only).
-func (c *Coordinator) Aborted(pushID string) error {
-	c.logf("aborted event for push %s", pushID)
+func (c *Coordinator) Aborted(pendingKey string) error {
+	c.logf("aborted event for pending %s", pendingKey)
 	return nil
 }

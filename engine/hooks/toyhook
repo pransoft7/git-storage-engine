@@ -1,4 +1,4 @@
 #!/bin/sh
 # Installed under the names pre-receive and reference-transaction.
-# `exec` keeps this process's parent = git receive-pack, which the engine uses as the push id.
+# `exec` keeps this process's parent = git receive-pack, which the engine uses as the pending key (the pid; the push's log id is generated separately).
 exec /usr/local/bin/toyengine hook "$(basename "$0")" "$@"

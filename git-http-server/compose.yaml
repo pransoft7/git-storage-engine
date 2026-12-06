@@ -3,6 +3,7 @@ services:
     build:
       context: ..
       dockerfile: git-http-server/Dockerfile
+    hostname: git-1  # this is returned by os.Hostname used by node part of pushids.
     ports:
       - "8080:80"
     volumes:

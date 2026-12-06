@@ -13,11 +13,12 @@ import (
 )
 
 // Pending is the engine's memory of one in-flight push, written in pre-receive
-// and consumed in the reference-transaction hooks. Key - PushID (the
-// receive-pack pid, which every hook of the same push shares).
+// and consumed in the reference-transaction hooks. Key names the file: the receive-pack
+// pid, which every hook of the same push shares. It is not the push's identity in the log
+// (Entry.PushID), because a pid can repeat.
 type Pending struct {
-	PushID string      `json:"push_id"`
-	Entry  model.Entry `json:"entry"` // draft; Entry.Seq stays 0 until published
+	Key   string      `json:"key"`
+	Entry model.Entry `json:"entry"` // draft; Entry.Seq stays 0 until published
 }
 
 // State lives in a directory on the node's local disk.
@@ -34,18 +35,18 @@ func Open(dir string) (*State, error) {
 	return &State{dir: dir}, nil
 }
 
-func (s *State) pendingPath(pushID string) string {
-	return filepath.Join(s.dir, "pending", pushID+".json")
+func (s *State) pendingPath(key string) string {
+	return filepath.Join(s.dir, "pending", key+".json")
 }
 
 // SavePending writes (or modifies by overwrite) the pending record atomically.
 func (s *State) SavePending(p Pending) error {
-	return writeAtomic(s.pendingPath(p.PushID), p)
+	return writeAtomic(s.pendingPath(p.Key), p)
 }
 
 // LoadPending returns the pending record or nil in absence.
-func (s *State) LoadPending(pushID string) (*Pending, error) {
-	b, err := os.ReadFile(s.pendingPath(pushID))
+func (s *State) LoadPending(key string) (*Pending, error) {
+	b, err := os.ReadFile(s.pendingPath(key))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -60,8 +61,8 @@ func (s *State) LoadPending(pushID string) (*Pending, error) {
 }
 
 // DeletePending removes the record if exists. No error if does not exist.
-func (s *State) DeletePending(pushID string) error {
-	err := os.Remove(s.pendingPath(pushID))
+func (s *State) DeletePending(key string) error {
+	err := os.Remove(s.pendingPath(key))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
