@@ -21,7 +21,6 @@ import (
 	"toyengine/internal/hookio"
 	"toyengine/internal/node"
 	"toyengine/internal/replay"
-	"toyengine/internal/store"
 )
 
 func main() {
@@ -102,7 +101,7 @@ func runHook(name string, args []string) int {
 	}
 	logf := newLogf(repo, name)
 
-	st, err := store.NewLocalDirStore(filepath.Join(dataDir(), "store", repo))
+	st, err := openStore(repo)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "toyengine:", err)
 		return 1
@@ -185,7 +184,7 @@ func runReplay(args []string) int {
 		fmt.Fprintf(os.Stderr, "toyengine: %s is not a bare git repo (run: git init --bare %s)\n", intoDir, intoDir)
 		return 1
 	}
-	st, err := store.NewLocalDirStore(filepath.Join(dataDir(), "store", repo))
+	st, err := openStoreReadOnly(repo)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "toyengine:", err)
 		return 1
@@ -206,14 +205,7 @@ func runReplay(args []string) int {
 }
 
 func runInspect(repo string) int {
-	// Read-only: never create directories. Whoever creates them owns them, and the hooks
-	// (running as www-data) must be the ones to do it, not an admin running inspect as root.
-	root := filepath.Join(dataDir(), "store", repo)
-	if _, err := os.Stat(filepath.Join(root, "log")); err != nil {
-		fmt.Fprintf(os.Stderr, "no log for repo %q under %s (nothing pushed yet, or wrong name)\n", repo, root)
-		return 1
-	}
-	st, err := store.NewLocalDirStore(root)
+	st, err := openStoreReadOnly(repo) // never creates anything (see store.go)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
