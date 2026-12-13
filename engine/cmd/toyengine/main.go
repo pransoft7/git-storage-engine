@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -32,7 +31,7 @@ func main() {
 		if len(os.Args) < 3 {
 			usage()
 		}
-		os.Exit(runHook(os.Args[2], os.Args[3:]))
+		os.Exit(runHook(os.Args[2], os.Args[3:], parentPendingKey))
 	case "inspect":
 		if len(os.Args) != 3 {
 			usage()
@@ -85,7 +84,9 @@ func newLogf(repo, hook string) func(string, ...any) {
 	}
 }
 
-func runHook(name string, args []string) int {
+// runHook handles one Git hook invocation. pendingKeyOf computes the pending-file key of the
+// hook's parent process (production: parentPendingKey, tests inject a failing one).
+func runHook(name string, args []string, pendingKeyOf func() (string, error)) int {
 	// Replay sets TOY_REPLAY=1 so that engine hooks installed in the target repo
 	// are no-ops: replay drives ref updates itself and must not re-publish them.
 	if os.Getenv("TOY_REPLAY") == "1" {
@@ -112,7 +113,9 @@ func runHook(name string, args []string) int {
 		return 1
 	}
 	c := &coordinator.Coordinator{Store: st, Node: ns, Logf: logf}
-	pendingKey := strconv.Itoa(os.Getppid()) // hook's parent = git receive-pack; names the pending file
+	// Names the pending file: <pid>-<starttime> of the hook's parent (git receive-pack).
+	// Fail closed: if it cannot be computed, each hook below refuses or only logs; never fall back to the pid.
+	pendingKey, keyErr := pendingKeyOf()
 
 	switch name {
 	case "pre-receive":
@@ -120,6 +123,11 @@ func runHook(name string, args []string) int {
 		if err != nil {
 			logf("bad stdin: %v", err)
 			fmt.Fprintln(os.Stderr, "toyengine:", err)
+			return 1
+		}
+		if keyErr != nil { // after reading stdin, so Git's writes are consumed before we refuse
+			logf("pre-receive failed: pending key: %v", keyErr)
+			fmt.Fprintln(os.Stderr, "toyengine: internal error:", keyErr)
 			return 1
 		}
 		err = c.PreReceive(coordinator.PreReceiveInput{
@@ -140,6 +148,18 @@ func runHook(name string, args []string) int {
 
 	case "reference-transaction":
 		if len(args) != 1 {
+			return 0
+		}
+		if keyErr != nil {
+			switch args[0] {
+			case "prepared":
+				// Without a key we cannot tell a push from anything else; refusing is the only safe answer.
+				logf("PREPARED FAILED: pending key: %v", keyErr)
+				fmt.Fprintln(os.Stderr, "toyengine: prepared failed:", keyErr)
+				return 1
+			case "committed", "aborted":
+				logf("%s: pending key unavailable, nothing recorded: %v", args[0], keyErr) // Git ignores our exit code here
+			}
 			return 0
 		}
 		switch args[0] {

@@ -9,10 +9,11 @@
 //	                                    to the log                 (Aborted: log only)
 //
 // Rules:
-//   - All hooks of one push share a PendingKey (the receive-pack pid). The pending
-//     record in node state, named by that key, is the mailbox from PreReceive to
-//     Prepared and Committed. The key can repeat over time; the log identity of a push
-//     is its PushID, generated once in PreReceive's caller and unique across nodes.
+//   - All hooks of one push share a PendingKey (<pid>-<starttime> of the receive-pack
+//     process). This pending record in node state is the mailbox from
+//     PreReceive to Prepared and Committed. A recycled pid has a different start time, so
+//     it never finds another push's record. the log identity of a push is its PushID,
+//     generated once in PreReceive's caller and unique across nodes.
 //   - Only pre-receive can refuse cleanly ("remote rejected"). An error in prepared
 //     aborts the push and can hang the client, so refuse early and fail in prepared
 //     only for real trouble.
@@ -64,7 +65,7 @@ func (c *Coordinator) logf(format string, args ...any) {
 
 // PreReceiveInput is everything the pre-receive hook knows about a push.
 type PreReceiveInput struct {
-	PendingKey     string            // receive-pack pid: names the node-local pending file
+	PendingKey     string            // <pid>-<starttime> of receive-pack: names the node-local pending file
 	PushID         string            // unique id of the push: becomes Entry.PushID in the log
 	Updates        []model.RefUpdate // from stdin: one per ref being pushed
 	QuarantinePath string            // $GIT_QUARANTINE_PATH; "" if unset

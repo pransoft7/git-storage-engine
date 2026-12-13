@@ -14,8 +14,8 @@ import (
 
 // Pending is the engine's memory of one in-flight push, written in pre-receive
 // and consumed in the reference-transaction hooks. Key names the file: the receive-pack
-// pid, which every hook of the same push shares. It is not the push's identity in the log
-// (Entry.PushID), because a pid can repeat.
+// <pid>-<starttime>, which every hook of the same push shares.
+// Different from push's identity in the log (Entry.PushID).
 type Pending struct {
 	Key   string      `json:"key"`
 	Entry model.Entry `json:"entry"` // draft; Entry.Seq stays 0 until published
