@@ -12,11 +12,13 @@ import (
 	"toyengine/internal/store"
 )
 
-// fresh temp dir as TOYENGINE_DIR
+// fresh temp dir as TOYENGINE_DIR, with localdir as the backend.
+// Tests that want another value, or none, set it afterwards.
 func emptyDataDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("TOYENGINE_DIR", dir)
+	t.Setenv("ENGINE_STORE", "localdir")
 	return dir
 }
 
@@ -32,18 +34,35 @@ func assertNothingCreated(t *testing.T, dir string) {
 	}
 }
 
-func TestOpenStoreDefaultIsLocalDir(t *testing.T) {
-	dir := emptyDataDir(t)
-	t.Setenv("ENGINE_STORE", "") // unset and empty both mean the default
-	st, err := openStore("demo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := st.(*store.LocalDirStore); !ok {
-		t.Fatalf("default backend is %T, want *store.LocalDirStore", st)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "store", "demo", "log")); err != nil {
-		t.Fatalf("openStore should create the store directories: %v", err)
+// ENGINE_STORE has no default. Unset and empty must both fail in every opener, and the message
+// must name the variable, the valid values and the likely cause (PassEnv).
+func TestOpenStoreWithoutEngineStoreIsRefused(t *testing.T) {
+	for _, mode := range []string{"unset", "empty"} {
+		for name, open := range map[string]func(string) (store.Store, error){
+			"openStore": openStore, "openStoreReadOnly": openStoreReadOnly,
+		} {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				dir := emptyDataDir(t)
+				if mode == "empty" {
+					t.Setenv("ENGINE_STORE", "")
+				} else {
+					os.Unsetenv("ENGINE_STORE") // t.Setenv in emptyDataDir restores it afterwards
+				}
+				st, err := open("demo")
+				if err == nil {
+					t.Fatalf("want an error, got store %T", st)
+				}
+				for _, want := range []string{"ENGINE_STORE", "localdir", "s3", "PassEnv"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("err = %q; want it to mention %q", err, want)
+					}
+				}
+				if st != nil {
+					t.Fatalf("returned a non-nil store with an error (typed-nil trap): %T", st)
+				}
+				assertNothingCreated(t, dir)
+			})
+		}
 	}
 }
 

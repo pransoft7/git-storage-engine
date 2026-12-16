@@ -27,6 +27,7 @@ func newHookRun(t *testing.T, stdin string) *hookRun {
 	t.Setenv("TOYENGINE_DIR", h.dir)
 	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "t.git"))
 	t.Setenv("TOY_REPLAY", "")
+	t.Setenv("ENGINE_STORE", "localdir") // tests of a missing setting unset it afterwards
 
 	var err error
 	if h.stdin, err = os.CreateTemp(t.TempDir(), "stdin"); err != nil {
@@ -162,6 +163,66 @@ func TestHookReplayNeverComputesAKey(t *testing.T) {
 		args []string
 	}{{"pre-receive", nil}, {"reference-transaction", []string{"prepared"}}} {
 		if rc := runHook(c.name, c.args, mustNotBeCalled); rc != 0 {
+			t.Fatalf("%s: rc = %d; want 0", c.name, rc)
+		}
+	}
+}
+
+// With no backend configured a hook refuses and creates nothing. The key works here, so the
+// refusal can only come from the missing setting.
+func TestHookRefusesWhenNoStoreIsConfigured(t *testing.T) {
+	for _, mode := range []string{"unset", "empty"} {
+		for _, c := range []struct {
+			name string
+			args []string
+		}{{"pre-receive", nil}, {"reference-transaction", []string{"prepared"}}} {
+			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				h := newHookRun(t, oneUpdate)
+				if mode == "empty" {
+					t.Setenv("ENGINE_STORE", "")
+				} else {
+					os.Unsetenv("ENGINE_STORE")
+				}
+				if rc := runHook(c.name, c.args, fixedKey); rc != 1 {
+					t.Fatalf("rc = %d; want 1 (refuse)", rc)
+				}
+				if got := h.stderrText(); !strings.Contains(got, "ENGINE_STORE") {
+					t.Fatalf("stderr = %q; want it to name ENGINE_STORE", got)
+				}
+				for _, sub := range []string{"store", "node"} {
+					if _, err := os.Stat(filepath.Join(h.dir, sub)); err == nil {
+						t.Fatalf("the refused hook created %s/ under the data dir", sub)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A pre-receive that refuses before parsing its input must still read everything Git wrote,
+// so Git never writes into a closed pipe.
+func TestHookPreReceiveReadsAllStdinWhenTheStoreFails(t *testing.T) {
+	h := newHookRun(t, oneUpdate)
+	t.Setenv("ENGINE_STORE", "")
+	if rc := runHook("pre-receive", nil, fixedKey); rc != 1 {
+		t.Fatalf("rc = %d; want 1 (refuse)", rc)
+	}
+	if n := h.stdinConsumed(); n != int64(len(oneUpdate)) {
+		t.Fatalf("hook read %d of %d stdin bytes before refusing", n, len(oneUpdate))
+	}
+}
+
+// Replay never needs a backend, so a missing setting must not stop it.
+// This fails if the check ever moves above the TOY_REPLAY return.
+func TestHookReplayIgnoresAMissingStore(t *testing.T) {
+	newHookRun(t, oneUpdate)
+	os.Unsetenv("ENGINE_STORE")
+	t.Setenv("TOY_REPLAY", "1")
+	for _, c := range []struct {
+		name string
+		args []string
+	}{{"pre-receive", nil}, {"reference-transaction", []string{"prepared"}}} {
+		if rc := runHook(c.name, c.args, fixedKey); rc != 0 {
 			t.Fatalf("%s: rc = %d; want 0", c.name, rc)
 		}
 	}

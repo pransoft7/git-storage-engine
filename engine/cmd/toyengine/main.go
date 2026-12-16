@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,6 +95,10 @@ func runHook(name string, args []string, pendingKeyOf func() (string, error)) in
 	}
 	if name != "pre-receive" && name != "reference-transaction" {
 		return 0 // not a hook we care about
+	}
+	if name == "pre-receive" {
+		// Git writes the ref list to our stdin. Read it all even when we refuse early.
+		defer func() { _, _ = io.Copy(io.Discard, os.Stdin) }()
 	}
 	repo, err := repoName()
 	if err != nil {
