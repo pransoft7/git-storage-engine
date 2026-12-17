@@ -472,8 +472,9 @@ func TestS3WriteToAMissingBucketExplainsItself(t *testing.T) {
 	f.failPuts(10, http.StatusForbidden, nil)
 
 	err := s.PutBlob("packs/x.pack", bytes.NewReader([]byte("x")))
-	if err == nil || !strings.Contains(err.Error(), `bucket "`+testBucket+`"`) || !strings.Contains(err.Error(), "never creates") {
-		t.Fatalf("PutBlob err = %v; want it to name the bucket and say S3Store never creates it", err)
+	if err == nil || !strings.Contains(err.Error(), `bucket "`+testBucket+`"`) || !strings.Contains(err.Error(), "never creates") ||
+		!strings.Contains(err.Error(), "init-store") {
+		t.Fatalf("PutBlob err = %v; want it to name the bucket, say S3Store never creates it and point at init-store", err)
 	}
 	won, err := s.TryAppend(entry(1, "mine"))
 	if err == nil || won || !strings.Contains(err.Error(), "403") {
@@ -505,5 +506,32 @@ func TestS3MissingBucketIsAnErrorNotAnEmptyLog(t *testing.T) {
 	}
 	if won, err := s.TryAppend(entry(1, "mine")); err == nil || won {
 		t.Fatalf("TryAppend = %v, %v; want false and an error", won, err)
+	}
+}
+
+// provisioning: the first call creates the bucket, later calls find it there (409) and are fine
+func TestS3EnsureBucketCreatesThenFindsIt(t *testing.T) {
+	f := newFakeS3(t)
+	s := newS3(f, "r1")
+	for i := 1; i <= 2; i++ {
+		if err := s.EnsureBucket(); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if n := f.bucketPutCount(); n != 2 {
+		t.Fatalf("%d bucket creates reached the server; want 2", n)
+	}
+	if n := f.putCount() + f.getCount() + f.listCount(); n != 0 {
+		t.Fatalf("EnsureBucket also sent %d object requests; want none", n)
+	}
+}
+
+// anything but created or already there is an error that says what the server answered
+func TestS3EnsureBucketReportsRealFailures(t *testing.T) {
+	f := newFakeS3(t)
+	f.missingBucket() // answers 403 to every PUT
+	err := newS3(f, "r1").EnsureBucket()
+	if err == nil || !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), testBucket) {
+		t.Fatalf("err = %v; want the bucket name and the 403", err)
 	}
 }

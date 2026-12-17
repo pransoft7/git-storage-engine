@@ -210,6 +210,23 @@ func unsure(status int) bool { return status == 0 || status >= 500 }
 
 func (s *S3Store) bucketURL() string { return s.endpoint + "/" + url.PathEscape(s.bucket) }
 
+// EnsureBucket creates the bucket for provisioning. A bucket that already exists is fine and returns 409.
+// Nothing else in S3Store calls it - missing bucket still fails loudly
+func (s *S3Store) EnsureBucket() error {
+	status, rc, err := s.send(http.MethodPut, s.bucketURL(), nil, 0, nil)
+	if err != nil {
+		return fmt.Errorf("s3 create bucket %q: %w", s.bucket, err)
+	}
+	defer rc.Close()
+	if status/100 == 2 || status == http.StatusConflict {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(rc, 4096))
+	var e struct{ Code string }
+	xml.Unmarshal(b, &e)
+	return fmt.Errorf("s3 create bucket %q: HTTP %d %s", s.bucket, status, e.Code)
+}
+
 // objectURL of key (relative to the repo) in the bucket
 func (s *S3Store) objectURL(key string) string {
 	segs := strings.Split(s.repo+"/"+key, "/")
@@ -296,7 +313,7 @@ func (s *S3Store) statusError(op, key string, status int, body io.Reader) *s3Err
 	xml.Unmarshal(b, &e)
 	msg := fmt.Sprintf("s3 %s %s: HTTP %d %s", op, key, status, e.Code)
 	if status == http.StatusForbidden || e.Code == "NoSuchBucket" {
-		msg += fmt.Sprintf(" (does bucket %q exist? S3Store never creates it; create it once, e.g. curl -X PUT %s)", s.bucket, s.bucketURL())
+		msg += fmt.Sprintf(" (does bucket %q exist? S3Store never creates it on its own, run: toyengine init-store)", s.bucket)
 	}
 	return &s3Error{msg: strings.TrimSpace(msg), code: e.Code}
 }

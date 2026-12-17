@@ -199,3 +199,83 @@ func TestReplayOfUnknownRepoFailsAndCreatesNothing(t *testing.T) {
 	}
 	assertNothingCreated(t, dir)
 }
+
+// answers every request with status (and an S3 error body when it is not 2xx) and remembers the last one
+func answeringS3(t *testing.T, status int) (url string, lastRequest func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var last string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		last = r.Method + " " + r.URL.RequestURI()
+		mu.Unlock()
+		w.WriteHeader(status)
+		if status >= 300 {
+			w.Write([]byte("<Error><Code>Whatever</Code></Error>"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() string { mu.Lock(); defer mu.Unlock(); return last }
+}
+
+func TestInitStoreWithoutEngineStoreIsRefused(t *testing.T) {
+	dir := emptyDataDir(t)
+	os.Unsetenv("ENGINE_STORE")
+	if rc := runInitStore(); rc == 0 {
+		t.Fatal("want a refusal when ENGINE_STORE is unset")
+	}
+	assertNothingCreated(t, dir)
+}
+
+// start.sh runs init-store as root, so with localdir it must not create anything (root owned dirs break pushes)
+func TestInitStoreLocalDirDoesNothing(t *testing.T) {
+	dir := emptyDataDir(t)
+	if rc := runInitStore(); rc != 0 {
+		t.Fatalf("rc = %d; want 0", rc)
+	}
+	assertNothingCreated(t, dir)
+}
+
+func TestInitStoreS3NeedsAnEndpoint(t *testing.T) {
+	dir := emptyDataDir(t)
+	t.Setenv("ENGINE_STORE", "s3")
+	t.Setenv("ENGINE_S3_ENDPOINT", "")
+	if rc := runInitStore(); rc == 0 {
+		t.Fatal("want a refusal without ENGINE_S3_ENDPOINT")
+	}
+	assertNothingCreated(t, dir)
+}
+
+// a new bucket (200) and one that already exists (409) both succeed, with one PUT /toyengine and nothing local
+func TestInitStoreS3ProvisionsTheBucket(t *testing.T) {
+	for name, status := range map[string]int{"new bucket": http.StatusOK, "already exists": http.StatusConflict} {
+		t.Run(name, func(t *testing.T) {
+			dir := emptyDataDir(t)
+			endpoint, lastRequest := answeringS3(t, status)
+			t.Setenv("ENGINE_STORE", "s3")
+			t.Setenv("ENGINE_S3_ENDPOINT", endpoint)
+			if rc := runInitStore(); rc != 0 {
+				t.Fatalf("rc = %d; want 0", rc)
+			}
+			if got, want := lastRequest(), "PUT /toyengine"; got != want {
+				t.Fatalf("the server saw %q; want %q", got, want)
+			}
+			assertNothingCreated(t, dir)
+		})
+	}
+}
+
+func TestInitStoreS3FailsLoudly(t *testing.T) {
+	forbidden, _ := answeringS3(t, http.StatusForbidden)
+	for name, endpoint := range map[string]string{"403": forbidden, "nothing listening": "http://127.0.0.1:1"} {
+		t.Run(name, func(t *testing.T) {
+			dir := emptyDataDir(t)
+			t.Setenv("ENGINE_STORE", "s3")
+			t.Setenv("ENGINE_S3_ENDPOINT", endpoint)
+			if rc := runInitStore(); rc == 0 {
+				t.Fatal("want a failure exit code")
+			}
+			assertNothingCreated(t, dir)
+		})
+	}
+}

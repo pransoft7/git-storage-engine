@@ -35,8 +35,10 @@ type fakeS3 struct {
 	getFaultStatus int
 	afterGet       func() // runs once, after the next GET looked the key up and before it answers
 	stallAll       bool
-	noBucket       bool // behave like SeaweedFS when the bucket is missing (measured on 4.50)
-	puts, gets     int  // requests that reached the handler
+	noBucket       bool            // behave like SeaweedFS when the bucket is missing (measured on 4.50)
+	buckets        map[string]bool // buckets created through PUT /<bucket>, a second create answers 409 like SeaweedFS
+	bucketPuts     int             // bucket creates that reached the handler
+	puts, gets     int             // requests that reached the handler
 	lists          int
 }
 
@@ -56,7 +58,7 @@ type putFault struct {
 
 func newFakeS3(t *testing.T) *fakeS3 {
 	t.Helper()
-	f := &fakeS3{objects: map[string][]byte{}, enforce: true, done: make(chan struct{})}
+	f := &fakeS3{objects: map[string][]byte{}, buckets: map[string]bool{}, enforce: true, done: make(chan struct{})}
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(func() {
 		close(f.done)
@@ -104,6 +106,11 @@ func (f *fakeS3) afterNextGet(fn func()) { f.mu.Lock(); f.afterGet = fn; f.mu.Un
 func (f *fakeS3) putCount() int  { f.mu.Lock(); defer f.mu.Unlock(); return f.puts }
 func (f *fakeS3) getCount() int  { f.mu.Lock(); defer f.mu.Unlock(); return f.gets }
 func (f *fakeS3) listCount() int { f.mu.Lock(); defer f.mu.Unlock(); return f.lists }
+func (f *fakeS3) bucketPutCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bucketPuts
+}
 
 func (f *fakeS3) object(name string) ([]byte, bool) {
 	f.mu.Lock()
@@ -143,6 +150,15 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case noBucket:
 		s3Error(w, http.StatusNotFound, "NoSuchBucket")
 	case r.Method == http.MethodPut && key == "": // create bucket
+		f.mu.Lock()
+		exists := f.buckets[bucket]
+		f.buckets[bucket] = true
+		f.bucketPuts++
+		f.mu.Unlock()
+		if exists {
+			s3Error(w, http.StatusConflict, "BucketAlreadyOwnedByYou")
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPut:
 		f.put(w, r, bucket+"/"+key)
