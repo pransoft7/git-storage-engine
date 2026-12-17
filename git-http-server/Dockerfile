@@ -17,11 +17,12 @@ COPY git-http-server/git-http.conf /etc/apache2/conf-available/git-http.conf
 
 RUN a2enconf git-http && \
     printf '%s\n' '#!/bin/sh' \
+    '/usr/local/bin/toyengine init-store || exit 1' \
     'exec /usr/sbin/apache2ctl -D FOREGROUND' \
     > /start.sh && chmod +x /start.sh
 
 # Toy storage engine: the binary Git hooks call, and its data dir
-# (store/ = the shared "S3", node/ = this server's local state).
+# (node/ = this server's local state, engine.log; store/ only exists with the localdir backend).
 COPY --from=engine-build /out/toyengine /usr/local/bin/toyengine
 RUN mkdir -p /var/lib/toyengine && chown www-data:www-data /var/lib/toyengine
 
