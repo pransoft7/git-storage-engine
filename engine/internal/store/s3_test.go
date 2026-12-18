@@ -535,3 +535,52 @@ func TestS3EnsureBucketReportsRealFailures(t *testing.T) {
 		t.Fatalf("err = %v; want the bucket name and the 403", err)
 	}
 }
+
+// the real server's address, or skip. These tests use bucket names nobody else uses.
+func realEndpoint(t *testing.T) string {
+	t.Helper()
+	endpoint := os.Getenv("ENGINE_S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("ENGINE_S3_ENDPOINT is not set; point it at a running SeaweedFS to run this")
+	}
+	return endpoint
+}
+
+// SeaweedFS answers 403 to a write and NoSuchBucket to a read when the bucket is missing.
+// The error must point at init-store and a read must not look like an empty log
+func TestS3RealServerMissingBucketIsLoud(t *testing.T) {
+	endpoint := realEndpoint(t)
+	s := store.NewS3Store(endpoint, fmt.Sprintf("toyengine-nobucket-%d", time.Now().UnixNano()), "r")
+
+	err := s.PutBlob("packs/x.pack", bytes.NewReader([]byte("x")))
+	if err == nil || !strings.Contains(err.Error(), "init-store") {
+		t.Fatalf("PutBlob err = %v; want a hint that points at init-store", err)
+	}
+	if h, err := s.Head(); err == nil {
+		t.Fatalf("Head = %d, nil; a missing bucket must be an error, not an empty log", h)
+	}
+	if _, err := s.ReadEntry(1); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("ReadEntry err = %v; want an error that is not fs.ErrNotExist", err)
+	}
+}
+
+// SeaweedFS answers 409 to a second create. EnsureBucket takes that as success.
+func TestS3RealServerEnsureBucketTwice(t *testing.T) {
+	endpoint := realEndpoint(t)
+	bucket := fmt.Sprintf("toyengine-ensure-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		req, _ := http.NewRequest(http.MethodDelete, endpoint+"/"+bucket, nil)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	})
+	s := store.NewS3Store(endpoint, bucket, "r")
+	for i := 1; i <= 2; i++ {
+		if err := s.EnsureBucket(); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if h, err := s.Head(); err != nil || h != 0 {
+		t.Fatalf("Head after EnsureBucket = %d, %v; want 0, nil (the bucket exists and is empty)", h, err)
+	}
+}
