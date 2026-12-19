@@ -15,14 +15,18 @@ RUN apt-get update && \
 
 COPY git-http-server/git-http.conf /etc/apache2/conf-available/git-http.conf
 
+# start.sh first removes the pid and socket files a killed Apache leaves behind, because a restarted
+# container keeps them and the CGI helper cannot bind a socket whose file already exists.
 RUN a2enconf git-http && \
     printf '%s\n' '#!/bin/sh' \
+    'rm -f /var/run/apache2/apache2.pid /var/run/apache2/socks/*' \
     '/usr/local/bin/toyengine init-store || exit 1' \
     'exec /usr/sbin/apache2ctl -D FOREGROUND' \
     > /start.sh && chmod +x /start.sh
 
 # Toy storage engine: the binary Git hooks call, and its data dir
-# (node/ = this server's local state, engine.log; store/ only exists with the localdir backend).
+# node/ = this server's local state, engine.log
+# store/ only exists with the localdir backend
 COPY --from=engine-build /out/toyengine /usr/local/bin/toyengine
 RUN mkdir -p /var/lib/toyengine && chown www-data:www-data /var/lib/toyengine
 
