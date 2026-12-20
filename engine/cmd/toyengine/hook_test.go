@@ -15,17 +15,19 @@ const oneUpdate = "0000000000000000000000000000000000000000 bbd828e01a500d406cd9
 
 // hookRun sets up one hook invocation: a temp data dir, a repo called "t", the given stdin, and a captured stderr.
 type hookRun struct {
-	t      *testing.T
-	dir    string // TOYENGINE_DIR
-	stdin  *os.File
-	stderr *os.File
+	t       *testing.T
+	dir     string // TOYENGINE_DIR
+	repoDir string // GIT_DIR: the repo's own directory, which holds its node state
+	stdin   *os.File
+	stderr  *os.File
 }
 
 func newHookRun(t *testing.T, stdin string) *hookRun {
 	t.Helper()
 	h := &hookRun{t: t, dir: t.TempDir()}
+	h.repoDir = filepath.Join(t.TempDir(), "t.git")
 	t.Setenv("TOYENGINE_DIR", h.dir)
-	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "t.git"))
+	t.Setenv("GIT_DIR", h.repoDir)
 	t.Setenv("TOY_REPLAY", "")
 	t.Setenv("ENGINE_STORE", "localdir") // tests of a missing setting unset it afterwards
 
@@ -64,7 +66,7 @@ func (h *hookRun) stdinConsumed() int64 {
 
 // pendingFiles lists the node's pending directory (empty if the hook staged nothing).
 func (h *hookRun) pendingFiles() []os.DirEntry {
-	entries, _ := os.ReadDir(filepath.Join(h.dir, "node", "t", "pending"))
+	entries, _ := os.ReadDir(filepath.Join(h.repoDir, "toyengine", "pending"))
 	return entries
 }
 
@@ -106,36 +108,74 @@ func TestHookPreparedFailsWhenTheKeyFails(t *testing.T) {
 	}
 }
 
-// With no key, a hook must not fall back to the bare parent pid (the old key): a note left under that name
-// must stay untouched. prepared would publish a draft found there, committed would record its slot.
+// committed cannot refuse (Git ignores its exit code), so a missing key can only be checked in the files:
+// a note under the bare parent pid must stay untouched and no marker may be written.
+// pre-receive and prepared are covered by the two ...WhenTheKeyFails tests above.
 func TestHookNeverFallsBackToTheBarePid(t *testing.T) {
-	for _, c := range []struct {
-		event string
-		seq   int // 0 = unpublished draft (prepared would publish it); else a published slot (committed would mark it)
-	}{{"prepared", 0}, {"committed", 7}} {
-		h := newHookRun(t, oneUpdate)
-		dir := filepath.Join(h.dir, "node", "t", "pending")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		note := filepath.Join(dir, strconv.Itoa(os.Getppid())+".json")
-		draft := fmt.Sprintf(`{"key":"x","entry":{"seq":%d,"push_id":"stale-draft","updates":[{"ref":"refs/heads/stale","old":"%s","new":"bbd828e01a500d406cd95e86e855bef0ee06e439"}]}}`,
-			c.seq, strings.Repeat("0", 40))
-		if err := os.WriteFile(note, []byte(draft), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	h := newHookRun(t, "")
+	dir := filepath.Join(h.repoDir, "toyengine", "pending")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	note := filepath.Join(dir, strconv.Itoa(os.Getppid())+".json")
+	draft := fmt.Sprintf(`{"key":"x","entry":{"seq":7,"push_id":"stale-draft","updates":[{"ref":"refs/heads/stale","old":"%s","new":"bbd828e01a500d406cd95e86e855bef0ee06e439"}]}}`, strings.Repeat("0", 40))
+	if err := os.WriteFile(note, []byte(draft), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-		runHook("reference-transaction", []string{c.event}, failingKey)
+	runHook("reference-transaction", []string{"committed"}, failingKey)
 
-		if got, err := os.ReadFile(note); err != nil || string(got) != draft {
-			t.Fatalf("%s: the note under the bare pid was consumed or changed (err %v)", c.event, err)
-		}
-		if entries, _ := os.ReadDir(filepath.Join(h.dir, "store", "t", "log")); len(entries) != 0 {
-			t.Fatalf("%s: %d log entries were published; want none", c.event, len(entries))
-		}
-		if entries, _ := os.ReadDir(filepath.Join(h.dir, "node", "t", "committed")); len(entries) != 0 {
-			t.Fatalf("%s: %d committed/ markers were written; want none", c.event, len(entries))
-		}
+	if got, err := os.ReadFile(note); err != nil || string(got) != draft {
+		t.Fatalf("the note under the bare pid was consumed or changed (err %v)", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(h.repoDir, "toyengine", "committed")); len(entries) != 0 {
+		t.Fatalf("%d committed/ markers were written; want none", len(entries))
+	}
+
+	// Control: with a working key of the same name the hook does use the note. So the checks above
+	// mean "refused to use the pid", not "looked in the wrong place".
+	pidKey := func() (string, error) { return strconv.Itoa(os.Getppid()), nil }
+	runHook("reference-transaction", []string{"committed"}, pidKey)
+
+	if _, err := os.Stat(filepath.Join(h.repoDir, "toyengine", "committed", "7")); err != nil {
+		t.Fatalf("control: marker 7 missing: %v", err)
+	}
+	if _, err := os.Stat(note); err == nil {
+		t.Fatal("control: the note was not consumed")
+	}
+}
+
+// pre-receive keeps its draft inside the repo's own directory.
+func TestHookPreReceiveStagesInsideTheRepo(t *testing.T) {
+	h := newHookRun(t, oneUpdate)
+	if rc := runHook("pre-receive", nil, fixedKey); rc != 0 {
+		t.Fatalf("rc = %d; want 0; stderr %q", rc, h.stderrText())
+	}
+	files := h.pendingFiles()
+	if len(files) != 1 || files[0].Name() != "1-1.json" {
+		t.Fatalf("pending files in <repo>/toyengine/pending = %v; want exactly 1-1.json", files)
+	}
+}
+
+// committed records the slot as a marker inside the repo's own directory and drops the pending file there.
+func TestHookCommittedRecordsInsideTheRepo(t *testing.T) {
+	h := newHookRun(t, "")
+	dir := filepath.Join(h.repoDir, "toyengine", "pending")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	draft := fmt.Sprintf(`{"key":"1-1","entry":{"seq":7,"push_id":"p","updates":[{"ref":"refs/heads/main","old":"%s","new":"bbd828e01a500d406cd95e86e855bef0ee06e439"}]}}`, strings.Repeat("0", 40))
+	if err := os.WriteFile(filepath.Join(dir, "1-1.json"), []byte(draft), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := runHook("reference-transaction", []string{"committed"}, fixedKey); rc != 0 {
+		t.Fatalf("rc = %d; want 0", rc)
+	}
+	if _, err := os.Stat(filepath.Join(h.repoDir, "toyengine", "committed", "7")); err != nil {
+		t.Fatalf("marker committed/7 missing inside the repo: %v (engine.log: %q)", err, h.engineLog())
+	}
+	if files := h.pendingFiles(); len(files) != 0 {
+		t.Fatalf("pending file not removed: %v", files)
 	}
 }
 
@@ -189,9 +229,9 @@ func TestHookRefusesWhenNoStoreIsConfigured(t *testing.T) {
 				if got := h.stderrText(); !strings.Contains(got, "ENGINE_STORE") {
 					t.Fatalf("stderr = %q; want it to name ENGINE_STORE", got)
 				}
-				for _, sub := range []string{"store", "node"} {
-					if _, err := os.Stat(filepath.Join(h.dir, sub)); err == nil {
-						t.Fatalf("the refused hook created %s/ under the data dir", sub)
+				for _, p := range []string{filepath.Join(h.dir, "store"), filepath.Join(h.repoDir, "toyengine")} {
+					if _, err := os.Stat(p); err == nil {
+						t.Fatalf("the refused hook created %s", p)
 					}
 				}
 			})

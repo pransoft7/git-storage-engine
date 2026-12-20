@@ -25,8 +25,9 @@ RUN a2enconf git-http && \
     > /start.sh && chmod +x /start.sh
 
 # Toy storage engine: the binary Git hooks call, and its data dir
-# node/ = this server's local state, engine.log
+# engine.log = this server's engine log
 # store/ only exists with the localdir backend
+# Per-repo node state is not here: it lives inside each repo, in /srv/git/<repo>.git/toyengine/
 COPY --from=engine-build /out/toyengine /usr/local/bin/toyengine
 RUN mkdir -p /var/lib/toyengine && chown www-data:www-data /var/lib/toyengine
 

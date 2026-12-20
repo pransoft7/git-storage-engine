@@ -53,8 +53,8 @@ func usage() {
 	os.Exit(2)
 }
 
-// dataDir is the engine's root: <dir>/store/<repo> is the shared "S3",
-// <dir>/node/<repo> is node-local state.
+// dataDir is the engine's root: <dir>/store/<repo> is the shared "S3" (localdir backend only)
+// and <dir>/engine.log is the node's log. Per-repo node state lives inside each repo's directory.
 func dataDir() string {
 	if d := os.Getenv("TOYENGINE_DIR"); d != "" {
 		return d
@@ -62,14 +62,19 @@ func dataDir() string {
 	return "/var/lib/toyengine"
 }
 
-// repoName derives the repo name from GIT_DIR ("." inside push hooks, where
-// the working directory is the bare repo): /srv/git/demo.git -> "demo".
-func repoName() (string, error) {
+// gitDir is the absolute path of the repo directory: GIT_DIR, or "." inside push hooks,
+// where the working directory is the bare repo.
+func gitDir() (string, error) {
 	gd := os.Getenv("GIT_DIR")
 	if gd == "" {
 		gd = "."
 	}
-	abs, err := filepath.Abs(gd)
+	return filepath.Abs(gd)
+}
+
+// repoName derives the repo name from the repo directory: /srv/git/demo.git -> "demo".
+func repoName() (string, error) {
+	abs, err := gitDir()
 	if err != nil {
 		return "", err
 	}
@@ -115,7 +120,12 @@ func runHook(name string, args []string, pendingKeyOf func() (string, error)) in
 		fmt.Fprintln(os.Stderr, "toyengine:", err)
 		return 1
 	}
-	ns, err := node.Open(filepath.Join(dataDir(), "node", repo))
+	repoDir, err := gitDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "toyengine:", err)
+		return 1
+	}
+	ns, err := node.OpenRepo(repoDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "toyengine:", err)
 		return 1
@@ -218,7 +228,7 @@ func runReplay(args []string) int {
 		return 1
 	}
 	// Node state tracks replay progress for this target repo; lives inside it.
-	ns, err := node.Open(filepath.Join(intoDir, "toyengine"))
+	ns, err := node.OpenRepo(intoDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "toyengine:", err)
 		return 1

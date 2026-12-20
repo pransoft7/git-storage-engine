@@ -35,6 +35,12 @@ func Open(dir string) (*State, error) {
 	return &State{dir: dir}, nil
 }
 
+// OpenRepo opens the state kept inside a bare repo's own directory (<repoDir>/toyengine), so it is
+// deleted, copied and backed up together with the repo it describes.
+func OpenRepo(repoDir string) (*State, error) {
+	return Open(filepath.Join(repoDir, "toyengine"))
+}
+
 func (s *State) pendingPath(key string) string {
 	return filepath.Join(s.dir, "pending", key+".json")
 }

@@ -1,6 +1,8 @@
 package node_test
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -109,5 +111,36 @@ func TestSetAppliedIdempotent(t *testing.T) {
 	}
 	if n, err := s.Applied(); err != nil || n != 3 {
 		t.Fatalf("want 3, got %d,%v", n, err)
+	}
+}
+
+// A repo's state lives inside the repo directory, so it is deleted and copied together with the repo.
+func TestOpenRepoKeepsStateInsideTheRepoDir(t *testing.T) {
+	repo := t.TempDir()
+	s, err := node.OpenRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"pending", "committed"} {
+		if fi, err := os.Stat(filepath.Join(repo, "toyengine", sub)); err != nil || !fi.IsDir() {
+			t.Fatalf("want directory %s/toyengine/%s: %v", repo, sub, err)
+		}
+	}
+	if err := s.SetApplied(1); err != nil {
+		t.Fatal(err)
+	}
+	// A second handle, and the plain Open used by replay on the same path, see the same marker.
+	s2, err := node.OpenRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := node.Open(filepath.Join(repo, "toyengine"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, h := range map[string]*node.State{"second OpenRepo": s2, "Open on <repo>/toyengine": s3} {
+		if w, _ := h.Applied(); w != 1 {
+			t.Fatalf("%s: Applied = %d; want 1", name, w)
+		}
 	}
 }
