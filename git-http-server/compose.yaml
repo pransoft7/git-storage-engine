@@ -22,6 +22,7 @@ services:
       ENGINE_STORE: s3
       ENGINE_S3_ENDPOINT: http://seaweedfs:8333
       TOYENGINE_DIR: /var/lib/toyengine
+      GIT_PROJECT_ROOT: /srv/git  # Location of repos - toyengine sync reads it (Apache sets the same value for git-http-backend)
     ports:
       - "8080:80"
     volumes:
