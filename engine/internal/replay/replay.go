@@ -32,8 +32,14 @@ func Apply(s store.Store, repoDir string, ns *node.State, opts Opts) error {
 		return err
 	}
 
+	// Repo is already up to date with log
 	if head == w {
 		return nil
+	}
+
+	// Marker seq beyond log's head
+	if w > head {
+		return fmt.Errorf("markers reach seq %d but the log head is %d (was the log wiped or replaced?)", w, head)
 	}
 
 	for seq := w + 1; seq <= head; seq++ {

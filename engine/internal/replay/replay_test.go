@@ -410,3 +410,24 @@ func TestApplyFailsWhenNodeStateIsUnreadable(t *testing.T) {
 		t.Fatal("Apply returned nil although the markers are unreadable")
 	}
 }
+
+// TestApplyErrorsWhenMarkersAreAheadOfTheLog: the repo claims entries the log does not have, for
+// example the log was wiped but the repo kept its markers. Apply must say so, not report success.
+func TestApplyErrorsWhenMarkersAreAheadOfTheLog(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey, sha, refName := commitPack(t, ms, "init")
+	mustAppend(t, ms, model.Entry{
+		Seq: 1, PushID: "1", PackKey: packKey,
+		Updates: []model.RefUpdate{{Ref: refName, Old: model.ZeroOID, New: sha}},
+	})
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	for seq := uint64(1); seq <= 3; seq++ {
+		if err := ns.SetApplied(seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err == nil {
+		t.Fatal("Apply returned nil although the markers (3) are ahead of the log head (1)")
+	}
+}
