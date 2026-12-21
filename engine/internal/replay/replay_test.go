@@ -2,6 +2,8 @@ package replay_test
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,5 +237,176 @@ func TestApplyResumes(t *testing.T) {
 	}
 	if w, _ := ns.Applied(); w != 2 {
 		t.Fatalf("want Applied=2, got %d", w)
+	}
+}
+
+// TestApplyLockedRefFailsCleanly: another process holds the ref lock (a push between prepared
+// and committed). Apply must fail without a marker or a ref change, and the next run must converge.
+func TestApplyLockedRefFailsCleanly(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey, sha, refName := commitPack(t, ms, "init")
+	mustAppend(t, ms, model.Entry{
+		Seq: 1, PushID: "1", PackKey: packKey,
+		Updates: []model.RefUpdate{{Ref: refName, Old: model.ZeroOID, New: sha}},
+	})
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+
+	lock := filepath.Join(target, refName+".lock")
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err == nil {
+		t.Fatal("Apply succeeded while the ref lock was held")
+	}
+	if got := refValue(t, target, refName); got != "" {
+		t.Fatalf("%s moved to %s despite the lock", refName, got)
+	}
+	if w, _ := ns.Applied(); w != 0 {
+		t.Fatalf("want Applied=0 after the failed run, got %d", w)
+	}
+
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("Apply after the lock was released: %v", err)
+	}
+	if got := refValue(t, target, refName); got != sha {
+		t.Fatalf("%s: want %s, got %q", refName, sha, got)
+	}
+	if w, _ := ns.Applied(); w != 1 {
+		t.Fatalf("want Applied=1, got %d", w)
+	}
+}
+
+// failAtStore fails ReadEntry for one slot, which stands in for a replay process that dies there.
+type failAtStore struct {
+	store.Store
+	seq uint64
+}
+
+func (f failAtStore) ReadEntry(seq uint64) (model.Entry, error) {
+	if seq == f.seq {
+		return model.Entry{}, errors.New("simulated crash")
+	}
+	return f.Store.ReadEntry(seq)
+}
+
+// TestApplyAfterCrashWithHole: the repo already has the effect of entries 1-6 but the marker for 5
+// is missing (a hole). Replay re-applies 5 and 6, and dies before it re-applies 6. A restart must
+// still end with the ref at entry 6's value, not stay at entry 5's value behind a watermark of 6.
+func TestApplyAfterCrashWithHole(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ref5, ref6 string
+	}{
+		{"entries 5 and 6 on the same ref", "refs/heads/main", "refs/heads/main"},
+		{"entries 5 and 6 on different refs", "refs/heads/x5", "refs/heads/x6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := store.NewMemStore()
+			refs := []string{"refs/heads/b1", "refs/heads/b2", "refs/heads/b3", "refs/heads/b4", tc.ref5, tc.ref6}
+			var shas []string
+			for i, ref := range refs {
+				packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i+1))
+				shas = append(shas, sha)
+				mustAppend(t, ms, model.Entry{
+					Seq: uint64(i + 1), PushID: fmt.Sprint(i + 1), PackKey: packKey,
+					Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+				})
+			}
+			target := bareRepo(t)
+			ns := openNodeState(t, target)
+			if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+				t.Fatal(err)
+			}
+			// Markers are now 1-6. Drop 5 to make the hole: 1 2 3 4 6.
+			if err := os.Remove(filepath.Join(target, "toyengine", "committed", "5")); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := replay.Apply(failAtStore{ms, 6}, target, ns, replay.Opts{}); err == nil {
+				t.Fatal("expected the simulated crash")
+			}
+			if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+				t.Fatalf("restart: %v", err)
+			}
+			if got := refValue(t, target, tc.ref6); got != shas[5] {
+				t.Fatalf("%s after restart: want entry 6's %s, got %q", tc.ref6, shas[5], got)
+			}
+		})
+	}
+}
+
+// headHook runs a callback the first time Head is called, so a test can change the node state at
+// a chosen point inside Apply.
+type headHook struct {
+	store.Store
+	once func()
+}
+
+func (h *headHook) Head() (uint64, error) {
+	if h.once != nil {
+		f := h.once
+		h.once = nil
+		f()
+	}
+	return h.Store.Head()
+}
+
+// TestApplyMarkerWrittenWhileSyncing: the markers have a hole (1 2 3 4 6) because entry 5 is in
+// flight on this node. While Apply runs, that push finishes and its hook writes marker 5. Apply then
+// dies before it re-applies entry 6. After a restart the ref must still end at entry 6's value.
+func TestApplyMarkerWrittenWhileSyncing(t *testing.T) {
+	ms := store.NewMemStore()
+	refs := []string{"refs/heads/b1", "refs/heads/b2", "refs/heads/b3", "refs/heads/b4", "refs/heads/main", "refs/heads/main"}
+	var shas []string
+	for i, ref := range refs {
+		packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i+1))
+		shas = append(shas, sha)
+		mustAppend(t, ms, model.Entry{
+			Seq: uint64(i + 1), PushID: fmt.Sprint(i + 1), PackKey: packKey,
+			Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+		})
+	}
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(target, "toyengine", "committed", "5")); err != nil {
+		t.Fatal(err)
+	}
+
+	livePush := &headHook{Store: failAtStore{ms, 6}, once: func() {
+		if err := ns.SetApplied(5); err != nil {
+			t.Error(err)
+		}
+	}}
+	// This run may succeed or hit the simulated crash, depending on where Apply starts.
+	_ = replay.Apply(livePush, target, ns, replay.Opts{})
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if got := refValue(t, target, "refs/heads/main"); got != shas[5] {
+		t.Fatalf("refs/heads/main after restart: want entry 6's %s, got %q", shas[5], got)
+	}
+}
+
+// TestApplyFailsWhenNodeStateIsUnreadable: if the markers cannot be read, Apply must say so, even
+// when the log has nothing to apply.
+func TestApplyFailsWhenNodeStateIsUnreadable(t *testing.T) {
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	committed := filepath.Join(target, "toyengine", "committed")
+	if err := os.Remove(committed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(committed, nil, 0o644); err != nil { // a file where the directory should be
+		t.Fatal(err)
+	}
+	if err := replay.Apply(store.NewMemStore(), target, ns, replay.Opts{}); err == nil {
+		t.Fatal("Apply returned nil although the markers are unreadable")
 	}
 }

@@ -85,26 +85,63 @@ func (s *State) SetApplied(seq uint64) error {
 	return markerFile.Close()
 }
 
-// Applied returns the last applied log seq (0 if none).
-func (s *State) Applied() (uint64, error) {
+// markers returns the seq of every committed/<seq> file. Files with non-numeric names ignored. No committed directory = no markers.
+func (s *State) markers() (map[uint64]bool, error) {
 	dir, err := os.ReadDir(filepath.Join(s.dir, "committed"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil
+		return nil, nil
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	entries := make(map[uint64]bool)
+	found := make(map[uint64]bool)
 	for _, entry := range dir {
 		n, err := strconv.ParseUint(entry.Name(), 10, 64)
 		if err != nil {
 			continue
 		}
-		entries[n] = true
+		found[n] = true
 	}
+	return found, nil
+}
+
+// watermark is the highest N such that markers 1..N all exist.
+func watermark(found map[uint64]bool) uint64 {
 	w := uint64(0)
-	for entries[w+1] {
+	for found[w+1] {
 		w++
+	}
+	return w
+}
+
+// Applied returns the last applied log seq (0 if none).
+func (s *State) Applied() (uint64, error) {
+	found, err := s.markers()
+	if err != nil {
+		return 0, err
+	}
+	return watermark(found), nil
+}
+
+// TrimMarkersAboveGap deletes every marker above the first gap, so the markers form one
+// unbroken run 1..N, and returns N. Without the trim, replaying the entry that fills a gap would
+// make the watermark jump over markers of entries replay has not applied again yet. Callers
+// should start from the returned N, not from a separate Applied() call, so both come from one scan.
+// It scans the whole directory on each call, which is slow for a long log but fine for a toy.
+func (s *State) TrimMarkersAboveGap() (uint64, error) {
+	found, err := s.markers()
+	if err != nil {
+		return 0, err
+	}
+	w := watermark(found)
+	for seq := range found {
+		if seq <= w {
+			continue
+		}
+		err := os.Remove(filepath.Join(s.dir, "committed", strconv.FormatUint(seq, 10)))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, err
+		}
 	}
 	return w, nil
 }

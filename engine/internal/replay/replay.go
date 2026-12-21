@@ -23,7 +23,7 @@ type Opts struct {
 // All git commands run with TOY_REPLAY=1 so any engine hooks installed in
 // repoDir are no-ops and do not re-publish the ref updates to the log.
 func Apply(s store.Store, repoDir string, ns *node.State, opts Opts) error {
-	w, err := ns.Applied()
+	w, err := ns.TrimMarkersAboveGap()
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 
 	"toyengine/internal/model"
@@ -142,5 +143,92 @@ func TestOpenRepoKeepsStateInsideTheRepoDir(t *testing.T) {
 		if w, _ := h.Applied(); w != 1 {
 			t.Fatalf("%s: Applied = %d; want 1", name, w)
 		}
+	}
+}
+
+// markerNames lists the files in <dir>/committed, sorted by name.
+func markerNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, "committed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+func TestTrimMarkersAboveGap(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		markers   []uint64
+		want      []string
+		watermark uint64
+	}{
+		{"no markers", nil, nil, 0},
+		{"no gap", []uint64{1, 2, 3}, []string{"1", "2", "3"}, 3},
+		{"one gap", []uint64{1, 2, 3, 4, 6}, []string{"1", "2", "3", "4"}, 4},
+		{"several gaps", []uint64{1, 2, 5, 6, 9}, []string{"1", "2"}, 2},
+		{"gap at the start", []uint64{2, 3}, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _ := node.Open(dir)
+			for _, seq := range tc.markers {
+				if err := s.SetApplied(seq); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for call := 1; call <= 2; call++ { // the second call must change nothing
+				w, err := s.TrimMarkersAboveGap()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if w != tc.watermark {
+					t.Fatalf("returned watermark on call %d: want %d, got %d", call, tc.watermark, w)
+				}
+				if got := markerNames(t, dir); !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("markers after trim call %d: want %v, got %v", call, tc.want, got)
+				}
+			}
+			if w, err := s.Applied(); err != nil || w != tc.watermark {
+				t.Fatalf("watermark: want %d, got %d,%v", tc.watermark, w, err)
+			}
+		})
+	}
+}
+
+// Files in committed/ that are not marker numbers are not ours to delete.
+func TestTrimMarkersAboveGapKeepsOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := node.Open(dir)
+	for _, seq := range []uint64{1, 3} {
+		if err := s.SetApplied(seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "committed", ".tmp-x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.TrimMarkersAboveGap()
+	if err != nil || w != 1 {
+		t.Fatalf("want watermark 1, got %d,%v", w, err)
+	}
+	if got, want := markerNames(t, dir), []string{".tmp-x", "1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("want %v, got %v", want, got)
+	}
+}
+
+func TestTrimMarkersAboveGapWithoutCommittedDir(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := node.Open(dir)
+	if err := os.RemoveAll(filepath.Join(dir, "committed")); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := s.TrimMarkersAboveGap(); err != nil || w != 0 {
+		t.Fatalf("want watermark 0 and no error, got %d,%v", w, err)
 	}
 }
