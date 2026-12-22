@@ -247,3 +247,27 @@ func TestSyncRepoWithOnlyAnEmptyEntry(t *testing.T) {
 		t.Fatalf("inspect rc=%d out=%q", rc, out)
 	}
 }
+
+// parseRepoName is the one rule for a repo name, shared by sync and create. It needs no GIT_PROJECT_ROOT.
+func TestRepoName(t *testing.T) {
+	t.Setenv("GIT_PROJECT_ROOT", "")
+	for _, tc := range []struct{ in, want string }{
+		{"demo2", "demo2"},
+		{"my-repo_1", "my-repo_1"},
+		{"demo2.git", "demo2"}, // the .git suffix is accepted and dropped
+		{"a.git.git", "a.git"}, // only one suffix is dropped, as in repoDir
+	} {
+		got, err := parseRepoName(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("parseRepoName(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestRepoNameRejectsBadNames(t *testing.T) {
+	for _, name := range []string{"", "a/b", `a\b`, "/abs", "..", "../etc", ".hidden", ".git"} {
+		if got, err := parseRepoName(name); !errors.Is(err, errBadName) || got != "" {
+			t.Errorf("parseRepoName(%q) = %q, %v; want \"\" and errBadName", name, got, err)
+		}
+	}
+}

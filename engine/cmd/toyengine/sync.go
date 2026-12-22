@@ -14,6 +14,16 @@ import (
 
 var errBadName = errors.New("invalid repo name")
 
+// parseRepoName turns a repo name given on the command line into the repo's name: it rejects an
+// empty name, a name with "/" or "\", and a leading ".", and drops a trailing ".git".
+// The name is the log's prefix in the store, so every command must apply this same rule.
+func parseRepoName(name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("%w: %q", errBadName, name)
+	}
+	return strings.TrimSuffix(name, ".git"), nil
+}
+
 // repoDir returns the path of the bare repo called name: <GIT_PROJECT_ROOT>/<name>.git.
 // It fails when GIT_PROJECT_ROOT is unset or empty, or when name is not a plain repo name.
 // It does not check that the directory exists.
@@ -22,14 +32,10 @@ func repoDir(name string) (string, error) {
 	if projRoot == "" {
 		return "", errors.New("GIT_PROJECT_ROOT is unset or empty")
 	}
-	if name == "" || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") {
-		return "", fmt.Errorf("%w: %q", errBadName, name)
+	name, err := parseRepoName(name)
+	if err != nil {
+		return "", err
 	}
-
-	if before, ok := strings.CutSuffix(name, ".git"); ok {
-		name = before
-	}
-
 	return filepath.Join(projRoot, name+".git"), nil
 }
 
