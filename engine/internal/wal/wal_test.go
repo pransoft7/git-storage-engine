@@ -280,3 +280,30 @@ func TestConflictMessageIsReadable(t *testing.T) {
 		})
 	}
 }
+
+// An entry with no updates (a repo's first entry when it is created before any push) changes no ref,
+// and later pushes validate and fold as if it were not there.
+func TestEmptyEntryChangesNoRef(t *testing.T) {
+	s := store.NewMemStore()
+	z := model.ZeroOID
+	if won, err := s.TryAppend(model.Entry{Seq: 1, PushID: "create", Updates: []model.RefUpdate{}}); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	if refs, err := wal.FoldRefs(s, 1); err != nil || len(refs) != 0 {
+		t.Fatalf("FoldRefs after the empty entry = %v, %v; want no refs", refs, err)
+	}
+
+	// A push that expects a ref that is not in the log is still refused.
+	if _, err := wal.Publish(s, push("bad", upd(main, oid("a"), oid("b")))); !errors.Is(err, wal.ErrConflict) {
+		t.Fatalf("Publish with a wrong Old = %v; want ErrConflict", err)
+	}
+	// A creating push gets slot 2, and the fold has just that ref.
+	seq, err := wal.Publish(s, push("p1", upd(main, z, oid("a"))))
+	if err != nil || seq != 2 {
+		t.Fatalf("Publish = %d, %v; want slot 2", seq, err)
+	}
+	refs, err := wal.FoldRefs(s, 2)
+	if err != nil || len(refs) != 1 || refs[main] != oid("a") {
+		t.Fatalf("FoldRefs = %v, %v; want only main=%s", refs, err, oid("a"))
+	}
+}

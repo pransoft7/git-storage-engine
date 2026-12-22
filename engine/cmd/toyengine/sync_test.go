@@ -218,3 +218,32 @@ func TestSyncUnreadableRepoPathIsAFailure(t *testing.T) {
 		t.Fatalf("got %d, want 1", rc)
 	}
 }
+
+// A repo whose log holds only an entry with no updates syncs to that entry and gains no refs.
+func TestSyncRepoWithOnlyAnEmptyEntry(t *testing.T) {
+	root := syncFixture(t, "demo", 0)
+	st, err := store.NewLocalDirStore(filepath.Join(dataDir(), "store", "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if won, err := st.TryAppend(model.Entry{Seq: 1, PushID: "create", Updates: []model.RefUpdate{}}); err != nil || !won {
+		t.Fatal(won, err)
+	}
+
+	var rc int
+	out := captureStdout(t, func() { rc = runSync([]string{"demo"}) })
+	if rc != 0 || out != "synced demo through seq 1\n" {
+		t.Fatalf("rc=%d out=%q", rc, out)
+	}
+	if got, want := markersOf(t, root, "demo"), []string{"1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("markers %v, want %v", got, want)
+	}
+	refs, err := exec.Command("git", "--git-dir", filepath.Join(root, "demo.git"), "for-each-ref").Output()
+	if err != nil || len(refs) != 0 {
+		t.Fatalf("refs %q, err %v; want none", refs, err)
+	}
+	out = captureStdout(t, func() { rc = runInspect("demo") })
+	if rc != 0 || !strings.Contains(out, "head=1") {
+		t.Fatalf("inspect rc=%d out=%q", rc, out)
+	}
+}

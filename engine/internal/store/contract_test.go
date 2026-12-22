@@ -258,6 +258,30 @@ func runContract(t *testing.T, newBackend func(t *testing.T) (open func() store.
 			}
 		}
 	})
+
+	// An entry with no ref updates and no pack is a legal log entry: it counts for Head, reads back
+	// as written, and a second claim on the same slot loses cleanly.
+	t.Run("EntryWithNoUpdates", func(t *testing.T) {
+		for name, updates := range map[string][]model.RefUpdate{"nil": nil, "empty": {}} {
+			t.Run(name, func(t *testing.T) {
+				s := newBackend(t)()
+				e := model.Entry{Seq: 1, PushID: "create-1", Updates: updates}
+				if won, err := s.TryAppend(e); err != nil || !won {
+					t.Fatalf("TryAppend = %v, %v; want true, nil", won, err)
+				}
+				if h, err := s.Head(); err != nil || h != 1 {
+					t.Fatalf("Head = %d, %v; want 1, nil", h, err)
+				}
+				got, err := s.ReadEntry(1)
+				if err != nil || !reflect.DeepEqual(got, e) {
+					t.Fatalf("ReadEntry = %+v, %v; want %+v", got, err, e)
+				}
+				if won, err := s.TryAppend(model.Entry{Seq: 1, PushID: "create-2", Updates: updates}); err != nil || won {
+					t.Fatalf("second claim of slot 1 = %v, %v; want false, nil", won, err)
+				}
+			})
+		}
+	})
 }
 
 func TestMemStoreContract(t *testing.T) {

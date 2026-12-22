@@ -431,3 +431,61 @@ func TestApplyErrorsWhenMarkersAreAheadOfTheLog(t *testing.T) {
 		t.Fatal("Apply returned nil although the markers (3) are ahead of the log head (1)")
 	}
 }
+
+// An entry with no pack and no updates is applied by recording it and nothing else.
+func TestApplyEmptyEntryOnly(t *testing.T) {
+	ms := store.NewMemStore()
+	mustAppend(t, ms, model.Entry{Seq: 1, PushID: "create", Updates: []model.RefUpdate{}})
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+
+	for run := 1; run <= 2; run++ {
+		if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+		if w, _ := ns.Applied(); w != 1 {
+			t.Fatalf("run %d: Applied = %d, want 1", run, w)
+		}
+		if refs := git(t, "--git-dir", target, "for-each-ref"); refs != "" {
+			t.Fatalf("run %d: refs %q, want none", run, refs)
+		}
+	}
+}
+
+// A log of [empty entry, push] replays to the push's ref, and so does a node whose live push
+// landed first, leaving a marker for entry 2 but none for entry 1.
+func TestApplyEmptyEntryThenPush(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		liveMarker bool
+	}{
+		{"replayed from scratch", false},
+		{"live push committed first (marker 2, no marker 1)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := store.NewMemStore()
+			mustAppend(t, ms, model.Entry{Seq: 1, PushID: "create", Updates: []model.RefUpdate{}})
+			packKey, sha, ref := commitPack(t, ms, "first push")
+			mustAppend(t, ms, model.Entry{
+				Seq: 2, PushID: "p1", PackKey: packKey,
+				Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+			})
+			target := bareRepo(t)
+			ns := openNodeState(t, target)
+			if tc.liveMarker {
+				if err := ns.SetApplied(2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := refValue(t, target, ref); got != sha {
+				t.Fatalf("%s = %q, want %s", ref, got, sha)
+			}
+			if w, _ := ns.Applied(); w != 2 {
+				t.Fatalf("Applied = %d, want 2", w)
+			}
+		})
+	}
+}
