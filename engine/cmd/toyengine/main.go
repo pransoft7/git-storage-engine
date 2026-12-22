@@ -7,6 +7,7 @@
 //	toyengine replay <repo> --into <dir>             replay the log into a bare repo
 //	toyengine sync <repo>                            catch the live repo up to the head of its log
 //	toyengine create <repo>                          start the log of a new, empty repo (once, on any node)
+//	toyengine ensure <repo>                          build this node's empty repo directory if the repo has a log
 //	toyengine init-store                             create the bucket (s3), run once at startup
 package main
 
@@ -47,6 +48,8 @@ func main() {
 		os.Exit(runSync(os.Args[2:]))
 	case "create":
 		os.Exit(runCreate(os.Args[2:]))
+	case "ensure":
+		os.Exit(runEnsure(os.Args[2:]))
 	case "init-store":
 		os.Exit(runInitStore())
 	default:
@@ -55,7 +58,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: toyengine hook <name> [args...] | toyengine inspect <repo> | toyengine replay <repo> --into <dir> | toyengine sync <repo> | toyengine create <repo> | toyengine init-store")
+	fmt.Fprintln(os.Stderr, "usage: toyengine hook <name> [args...] | toyengine inspect <repo> | toyengine replay <repo> --into <dir> | toyengine sync <repo> | toyengine create <repo> | toyengine ensure <repo> | toyengine init-store")
 	os.Exit(2)
 }
 
