@@ -29,6 +29,9 @@ RUN a2enconf git-http && \
 # store/ only exists with the localdir backend
 # Per-repo node state is not here: it lives inside each repo, in /srv/git/<repo>.git/toyengine/
 COPY --from=engine-build /out/toyengine /usr/local/bin/toyengine
+# The hook shim under the names of the two hooks the engine uses. git-http.conf points core.hooksPath here.
+COPY --chmod=755 engine/hooks/toyhook /usr/local/lib/toyengine/hooks/pre-receive
+COPY --chmod=755 engine/hooks/toyhook /usr/local/lib/toyengine/hooks/reference-transaction
 RUN mkdir -p /var/lib/toyengine && chown www-data:www-data /var/lib/toyengine
 
 EXPOSE 80
