@@ -100,6 +100,22 @@ func openNodeState(t *testing.T, repoDir string) *node.State {
 	return ns
 }
 
+// importPack indexes the pack stored under packKey in ms into the bare repo at repoDir, so the repo
+// has that commit's objects without any log entry having been applied.
+func importPack(t *testing.T, ms *store.MemStore, packKey, repoDir string) {
+	t.Helper()
+	r, err := ms.GetBlob(packKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	cmd := exec.Command("git", "--git-dir", repoDir, "index-pack", "--stdin")
+	cmd.Stdin = r
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("index-pack: %v\n%s", err, out)
+	}
+}
+
 // TestApplyEmptyLog: no log entries → Apply returns nil, Applied stays 0.
 func TestApplyEmptyLog(t *testing.T) {
 	ms := store.NewMemStore()
@@ -164,7 +180,9 @@ func TestApplyDelete(t *testing.T) {
 	}
 }
 
-// TestApplyIdempotent: running Apply twice produces the same result without error.
+// TestApplyIdempotent: running Apply twice produces the same result without error. The second run
+// finds nothing to do and returns before the loop; TestApplyWhenRefAlreadyHasTheNewValue covers
+// running an entry again.
 func TestApplyIdempotent(t *testing.T) {
 	ms := store.NewMemStore()
 	packKey, commitSHA, refName := commitPack(t, ms, "init")
@@ -187,6 +205,41 @@ func TestApplyIdempotent(t *testing.T) {
 	}
 	if w, _ := ns.Applied(); w != 1 {
 		t.Fatalf("want Applied=1, got %d", w)
+	}
+}
+
+// TestApplyWhenRefAlreadyHasTheNewValue: the repo already has entry 1's effect but its marker is
+// gone, so Apply runs the entry again. The ref is already at the entry's new value, so nothing
+// may change and there must be no error.
+func TestApplyWhenRefAlreadyHasTheNewValue(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey, sha, ref := commitPack(t, ms, "init")
+	mustAppend(t, ms, model.Entry{
+		Seq: 1, PushID: "1", PackKey: packKey,
+		Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+	})
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatal(err)
+	}
+	// Forget that entry 1 was applied, so the next run goes through the loop.
+	if err := os.Remove(filepath.Join(target, "toyengine", "committed", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := ns.Applied(); w != 0 {
+		t.Fatalf("setup: Applied = %d, want 0 so that Apply runs entry 1 again", w)
+	}
+
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("second Apply: %v", err)
+	}
+	if got := refValue(t, target, ref); got != sha {
+		t.Fatalf("%s = %q, want %s", ref, got, sha)
+	}
+	if w, _ := ns.Applied(); w != 1 {
+		t.Fatalf("Applied = %d, want 1", w)
 	}
 }
 
@@ -308,13 +361,20 @@ func TestApplyAfterCrashWithHole(t *testing.T) {
 			ms := store.NewMemStore()
 			refs := []string{"refs/heads/b1", "refs/heads/b2", "refs/heads/b3", "refs/heads/b4", tc.ref5, tc.ref6}
 			var shas []string
+			last := map[string]string{} // the value each ref got from its previous entry
 			for i, ref := range refs {
 				packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i+1))
 				shas = append(shas, sha)
+				// A real log only holds an entry whose Old is the ref's current value, so use that.
+				old := model.ZeroOID
+				if v, ok := last[ref]; ok {
+					old = v
+				}
 				mustAppend(t, ms, model.Entry{
 					Seq: uint64(i + 1), PushID: fmt.Sprint(i + 1), PackKey: packKey,
-					Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+					Updates: []model.RefUpdate{{Ref: ref, Old: old, New: sha}},
 				})
+				last[ref] = sha
 			}
 			target := bareRepo(t)
 			ns := openNodeState(t, target)
@@ -328,6 +388,10 @@ func TestApplyAfterCrashWithHole(t *testing.T) {
 
 			if err := replay.Apply(failAtStore{ms, 6}, target, ns, replay.Opts{}); err == nil {
 				t.Fatal("expected the simulated crash")
+			}
+			// The crash froze the replay half-way. The ref must already be at entry 6's value, not an older one.
+			if got := refValue(t, target, tc.ref6); got != shas[5] {
+				t.Fatalf("%s right after the crash: want entry 6's %s, got %q", tc.ref6, shas[5], got)
 			}
 			if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
 				t.Fatalf("restart: %v", err)
@@ -362,13 +426,20 @@ func TestApplyMarkerWrittenWhileSyncing(t *testing.T) {
 	ms := store.NewMemStore()
 	refs := []string{"refs/heads/b1", "refs/heads/b2", "refs/heads/b3", "refs/heads/b4", "refs/heads/main", "refs/heads/main"}
 	var shas []string
+	last := map[string]string{} // the value each ref got from its previous entry
 	for i, ref := range refs {
 		packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i+1))
 		shas = append(shas, sha)
+		// A real log only holds an entry whose Old is the ref's current value, so use that.
+		old := model.ZeroOID
+		if v, ok := last[ref]; ok {
+			old = v
+		}
 		mustAppend(t, ms, model.Entry{
 			Seq: uint64(i + 1), PushID: fmt.Sprint(i + 1), PackKey: packKey,
-			Updates: []model.RefUpdate{{Ref: ref, Old: model.ZeroOID, New: sha}},
+			Updates: []model.RefUpdate{{Ref: ref, Old: old, New: sha}},
 		})
+		last[ref] = sha
 	}
 	target := bareRepo(t)
 	ns := openNodeState(t, target)
@@ -487,5 +558,293 @@ func TestApplyEmptyEntryThenPush(t *testing.T) {
 				t.Fatalf("Applied = %d, want 2", w)
 			}
 		})
+	}
+}
+
+// TestApplyOnRepoWithMissingRef: the markers say entry 1 is applied, but the repo has no ref.
+// Entry 2 expects the ref at entry 1's value, so Apply must fail with an error that names the ref,
+// leave the ref absent and write no marker for entry 2.
+func TestApplyOnRepoWithMissingRef(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey1, sha1, _ := commitPack(t, ms, "Entry 1 commit")
+	mustAppend(t, ms, model.Entry{Seq: 1, PushID: "p1", PackKey: packKey1,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: model.ZeroOID, New: sha1}}})
+
+	packKey2, sha2, _ := commitPack(t, ms, "Entry 2 commit")
+	mustAppend(t, ms, model.Entry{Seq: 2, PushID: "p2", PackKey: packKey2,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: sha1, New: sha2}}})
+
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	// Only adding the marker but Seq 1 is not synced in the local repo
+	if err := ns.SetApplied(1); err != nil {
+		t.Fatal(err)
+	}
+
+	err := replay.Apply(ms, target, ns, replay.Opts{})
+	if err == nil {
+		t.Fatal("Apply returned nil, want an error: refs/heads/main is missing but entry 2 expects it at entry 1's value")
+	}
+	if !strings.Contains(err.Error(), "refs/heads/main") {
+		t.Fatalf("error %q does not name refs/heads/main", err)
+	}
+	if !strings.Contains(err.Error(), "rebuild") {
+		t.Fatalf("error %q does not tell the operator to rebuild the node", err)
+	}
+	if got := refValue(t, target, "refs/heads/main"); got != "" {
+		t.Fatalf("refs/heads/main is %q, want it absent", got)
+	}
+	if w, _ := ns.Applied(); w != 1 {
+		t.Fatalf("Applied = %d, want 1 (no marker for entry 2)", w)
+	}
+}
+
+// TestApplyOnRepoWithDeletedRef: the repo has no ref (the marker for entry 1 claims a ref the repo
+// never got), but entry 3 of the log deletes that ref. The missing ref is exactly what the log
+// ends with, so Apply must succeed, leave the ref absent and record entries 2 and 3.
+func TestApplyOnRepoWithDeletedRef(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey1, sha1, _ := commitPack(t, ms, "Entry 1 commit")
+	mustAppend(t, ms, model.Entry{Seq: 1, PushID: "p1", PackKey: packKey1,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: model.ZeroOID, New: sha1}}})
+
+	packKey2, sha2, _ := commitPack(t, ms, "Entry 2 commit")
+	mustAppend(t, ms, model.Entry{Seq: 2, PushID: "p2", PackKey: packKey2,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: sha1, New: sha2}}})
+
+	mustAppend(t, ms, model.Entry{Seq: 3, PushID: "p3",
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: sha2, New: model.ZeroOID}}})
+
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	if err := ns.SetApplied(1); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := refValue(t, target, "refs/heads/main"); got != "" {
+		t.Fatalf("refs/heads/main is %q, want it absent", got)
+	}
+	if w, _ := ns.Applied(); w != 3 {
+		t.Fatalf("Applied = %d, want 3 (entries 2 and 3 recorded)", w)
+	}
+}
+
+// TestApplyDoesNotMoveRefBackwards: the repo is already at entry 3's value, but its markers are gone,
+// so Apply goes through entries 1 to 3 again and dies before entry 3. Entries 1 and 2 hold older
+// values of the same ref and must not be written over entry 3's. Looking only at the final state
+// would miss this (the old code ends right), so the crash freezes the run half-way.
+func TestApplyDoesNotMoveRefBackwards(t *testing.T) {
+	ms := store.NewMemStore()
+	const ref = "refs/heads/main"
+	var shas []string
+	old := model.ZeroOID
+	for i := 1; i <= 3; i++ {
+		packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i))
+		mustAppend(t, ms, model.Entry{
+			Seq: uint64(i), PushID: fmt.Sprint(i), PackKey: packKey,
+			Updates: []model.RefUpdate{{Ref: ref, Old: old, New: sha}},
+		})
+		shas = append(shas, sha)
+		old = sha
+	}
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatal(err)
+	}
+	// Forget everything that was applied, as a slower process that started from nothing would.
+	for seq := 1; seq <= 3; seq++ {
+		if err := os.Remove(filepath.Join(target, "toyengine", "committed", fmt.Sprint(seq))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w, _ := ns.Applied(); w != 0 {
+		t.Fatalf("setup: Applied = %d, want 0 so that Apply runs every entry again", w)
+	}
+
+	if err := replay.Apply(failAtStore{ms, 3}, target, ns, replay.Opts{}); err == nil {
+		t.Fatal("expected the simulated crash")
+	}
+	if got := refValue(t, target, ref); got != shas[2] {
+		t.Fatalf("%s right after the crash = %q, want entry 3's %s (it must not go back to an older value)", ref, got, shas[2])
+	}
+
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if got := refValue(t, target, ref); got != shas[2] {
+		t.Fatalf("%s after the restart = %q, want %s", ref, got, shas[2])
+	}
+	if w, _ := ns.Applied(); w != 3 {
+		t.Fatalf("Applied = %d, want 3", w)
+	}
+}
+
+// TestApplyFailsWhenRefIsAtAnUnknownValue: the markers say entry 1 is applied, but the ref is at a
+// commit that no log entry ever gave it. Apply must fail with an error that names the ref, leave the
+// ref alone and write no marker for entry 2.
+func TestApplyFailsWhenRefIsAtAnUnknownValue(t *testing.T) {
+	ms := store.NewMemStore()
+	packKey1, sha1, _ := commitPack(t, ms, "Entry 1 commit")
+	mustAppend(t, ms, model.Entry{Seq: 1, PushID: "p1", PackKey: packKey1,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: model.ZeroOID, New: sha1}}})
+	packKey2, sha2, _ := commitPack(t, ms, "Entry 2 commit")
+	mustAppend(t, ms, model.Entry{Seq: 2, PushID: "p2", PackKey: packKey2,
+		Updates: []model.RefUpdate{{Ref: "refs/heads/main", Old: sha1, New: sha2}}})
+
+	// A commit the log never mentions, kept in its own store so it is not part of the log.
+	stray := store.NewMemStore()
+	strayPack, strayCommit, _ := commitPack(t, stray, "stray commit")
+
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	importPack(t, stray, strayPack, target)
+	git(t, "--git-dir", target, "update-ref", "refs/heads/main", strayCommit)
+	if err := ns.SetApplied(1); err != nil {
+		t.Fatal(err)
+	}
+
+	err := replay.Apply(ms, target, ns, replay.Opts{})
+	if err == nil {
+		t.Fatal("Apply returned nil, want an error: refs/heads/main is at a value the log never gave it")
+	}
+	if !strings.Contains(err.Error(), "refs/heads/main") {
+		t.Fatalf("error %q does not name refs/heads/main", err)
+	}
+	if !strings.Contains(err.Error(), "rebuild") {
+		t.Fatalf("error %q does not tell the operator to rebuild the node", err)
+	}
+	if got := refValue(t, target, "refs/heads/main"); got != strayCommit {
+		t.Fatalf("refs/heads/main is %q, want it left at %s", got, strayCommit)
+	}
+	if w, _ := ns.Applied(); w != 1 {
+		t.Fatalf("Applied = %d, want 1 (no marker for entry 2)", w)
+	}
+}
+
+// appendChain adds n entries to ms that move ref forward one commit at a time, each with its pack and
+// the real old value, and returns the commit ids and the pack keys in order.
+func appendChain(t *testing.T, ms *store.MemStore, ref string, n int) (shas, packKeys []string) {
+	t.Helper()
+	old := model.ZeroOID
+	for i := 1; i <= n; i++ {
+		packKey, sha, _ := commitPack(t, ms, fmt.Sprintf("entry %d", i))
+		mustAppend(t, ms, model.Entry{
+			Seq: uint64(i), PushID: fmt.Sprint(i), PackKey: packKey,
+			Updates: []model.RefUpdate{{Ref: ref, Old: old, New: sha}},
+		})
+		shas = append(shas, sha)
+		packKeys = append(packKeys, packKey)
+		old = sha
+	}
+	return shas, packKeys
+}
+
+// TestApplyWhenRefMovesBetweenReadAndWrite: Apply reads the ref and decides to write it, and the write
+// fails because another process moved the ref in between. Apply must look at the ref again and decide
+// by the value it finds now, not by the one it read first. A hook in the target repo plays the other
+// process: it sets the ref behind update-ref's back and aborts the write.
+func TestApplyWhenRefMovesBetweenReadAndWrite(t *testing.T) {
+	const ref = "refs/heads/main"
+	for _, tc := range []struct {
+		name     string
+		inTheLog bool
+	}{
+		{"the ref moved to a later entry's value", true},
+		{"the ref moved to a value the log never gave it", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := store.NewMemStore()
+			shas, packs := appendChain(t, ms, ref, 3)
+			target := bareRepo(t)
+			ns := openNodeState(t, target)
+
+			moved := shas[2]
+			if tc.inTheLog {
+				importPack(t, ms, packs[2], target)
+			} else {
+				stray := store.NewMemStore()
+				strayPack, strayCommit, _ := commitPack(t, stray, "stray commit")
+				importPack(t, stray, strayPack, target)
+				moved = strayCommit
+			}
+			hook := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\necho %s > %s\nexit 1\n", moved, filepath.Join(target, ref))
+			if err := os.WriteFile(filepath.Join(target, "hooks", "reference-transaction"), []byte(hook), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			err := replay.Apply(ms, target, ns, replay.Opts{})
+			wantApplied := uint64(3)
+			if tc.inTheLog {
+				if err != nil {
+					t.Fatalf("Apply: %v", err)
+				}
+			} else {
+				wantApplied = 0
+				if err == nil {
+					t.Fatal("Apply returned nil, want an error: the ref holds a value the log never gave it")
+				}
+				if !strings.Contains(err.Error(), moved) {
+					t.Fatalf("error %q does not show the value the ref has now (%s)", err, moved)
+				}
+			}
+			if got := refValue(t, target, ref); got != moved {
+				t.Fatalf("%s = %q, want %s", ref, got, moved)
+			}
+			if w, _ := ns.Applied(); w != wantApplied {
+				t.Fatalf("Applied = %d, want %d", w, wantApplied)
+			}
+		})
+	}
+}
+
+// staleHeadStore reports a head one entry too low the first time Head is called, as if the log had
+// grown after Apply started.
+type staleHeadStore struct {
+	store.Store
+	served bool
+}
+
+func (s *staleHeadStore) Head() (uint64, error) {
+	h, err := s.Store.Head()
+	if err != nil || s.served {
+		return h, err
+	}
+	s.served = true
+	return h - 1, nil
+}
+
+// TestApplyReadsTheLogHeadAgainBeforeCallingARefUnknown: the ref has entry 3's value, but Apply started
+// when the head was 2 and so replays entries 1 and 2 only. Entry 3 is the only thing that explains the
+// ref's value, so Apply has to look past the head it started with before it calls the value unknown.
+func TestApplyReadsTheLogHeadAgainBeforeCallingARefUnknown(t *testing.T) {
+	const ref = "refs/heads/main"
+	ms := store.NewMemStore()
+	shas, _ := appendChain(t, ms, ref, 3)
+	target := bareRepo(t)
+	ns := openNodeState(t, target)
+	if err := replay.Apply(ms, target, ns, replay.Opts{}); err != nil {
+		t.Fatal(err)
+	}
+	for seq := 1; seq <= 3; seq++ {
+		if err := os.Remove(filepath.Join(target, "toyengine", "committed", fmt.Sprint(seq))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w, _ := ns.Applied(); w != 0 {
+		t.Fatalf("setup: Applied = %d, want 0", w)
+	}
+
+	if err := replay.Apply(&staleHeadStore{Store: ms}, target, ns, replay.Opts{}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := refValue(t, target, ref); got != shas[2] {
+		t.Fatalf("%s = %q, want %s", ref, got, shas[2])
+	}
+	if w, _ := ns.Applied(); w != 2 {
+		t.Fatalf("Applied = %d, want 2 (the head Apply started with)", w)
 	}
 }
